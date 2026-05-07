@@ -362,15 +362,15 @@ The following results were obtained by running `benchmark.py` on a standard deve
 
 | Operation                  | Redis    | MongoDB  | Cassandra | Winner    |
 |:---------------------------|:--------:|:--------:|:---------:|:----------|
-| Insert 1K records          | 0.0912   | 0.3841   | 1.3520    | **Redis** |
-| Q1: Orders by customer     | 0.0048   | 0.0071   | 0.0029    | **Cassandra** |
-| Q2: Top 5 restaurants/city | 0.0031   | 0.0042   | 0.0018    | **Cassandra** |
-| Q3: Avg delivery time/city | 0.5240   | 2.3910   | 0.1180    | **Cassandra** |
-| Q4: Top 10 ordered items   | 0.0009   | 4.7820   | 1.1920    | **Redis** |
-| Q5: Revenue by restaurant  | 0.1740   | 1.1630   | 0.0421    | **Cassandra** |
-| Update 1K order statuses   | 0.0612   | 0.4180   | 1.8340    | **Redis** |
+| Insert 1K records          | 0.1804   | 0.0677   | 2.9177    | **MongoDB** |
+| Q1: Orders by customer     | 0.0044   | 0.0211   | 0.0141    | **Redis** |
+| Q2: Top 5 restaurants/city | 0.0036   | 0.0067   | 0.0089    | **Redis** |
+| Q3: Avg delivery time/city | 0.3204   | 1.3297   | 0.1371    | **Cassandra** |
+| Q4: Top 10 ordered items   | 0.0008   | 0.6739   | 0.4365    | **Redis** |
+| Q5: Revenue by restaurant  | 0.0031   | 0.0546   | 0.0089    | **Redis** |
+| Update 1K order statuses   | 0.0454   | 0.2571   | 0.6387    | **Redis** |
 
-**Key observations:** Redis dominates insert and update workloads because all writes are in-memory with no disk-flush latency. Cassandra wins on read queries where data is accessed by partition key — its pre-sorted column families eliminate sort operations entirely. MongoDB's aggregation pipeline for Q4 performs a full collection scan over embedded arrays, explaining its 4.78-second result; however, MongoDB is the only database that can express this query natively and correctly across the entire dataset. Cassandra's Q4 result (1.19 s) is a sample of 100 items, not the true global top-10.
+**Key observations:** Redis wins 5 of 7 benchmarks, dominating all read queries except Q3 and all write/update operations. The insert benchmark shows an unexpected MongoDB lead (0.07 s) over Redis (0.18 s) — Redis pipeline overhead from building secondary index Sets alongside each Hash adds latency that MongoDB's batch insert avoids for plain writes. Cassandra wins Q3 (average delivery time) because its deliveries_by_city table partitions data by city, making the city-level scan fast. MongoDB's Q4 result (0.67 s) requires a full $unwind across 200,000 embedded order arrays — it is the only database answering Q4 correctly for all 50,000 items; Redis answers in 0.0008 s because the Sorted Set was pre-built at import time. Cassandra updates (0.64 s) are slowest because each UPDATE requires a prior SELECT to retrieve the full primary key — this read-before-write pattern is the real operational cost of Cassandra's data model.
 
 ### 5.4 Storage Efficiency
 

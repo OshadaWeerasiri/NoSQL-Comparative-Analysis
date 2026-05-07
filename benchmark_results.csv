@@ -1,0 +1,8 @@
+operation,redis_s,mongo_s,cassandra_s,winner
+Insert 1K records,1.5531,0.3018,5.0667,MongoDB
+Q1: Orders by customer,0.0035,0.0225,0.0116,Redis
+Q2: Top 5 restaurants/city,0.0027,0.0091,0.0065,Redis
+Q3: Avg delivery time/city,0.321,1.3785,0.1593,Cassandra
+Q4: Top 10 ordered items,0.0013,0.8459,0.3774,Redis
+Q5: Revenue by restaurant/date,0.0029,0.0609,0.0065,Redis
+Update 1K order statuses,0.034,0.0974,0.6106,Redis

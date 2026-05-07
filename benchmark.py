@@ -19,6 +19,7 @@ import os
 import sys
 import time
 import types
+import asyncio
 import random
 import csv
 import statistics
@@ -34,6 +35,9 @@ if sys.version_info >= (3, 12) and "asyncore" not in sys.modules:
     })
     _stub.__getattr__ = lambda name: (lambda *a, **k: None)
     sys.modules["asyncore"] = _stub
+
+# AsyncioConnection requires a running event loop in the main thread
+asyncio.set_event_loop(asyncio.new_event_loop())
 
 from cassandra.io.asyncioreactor import AsyncioConnection
 from cassandra.cluster import Cluster
@@ -59,8 +63,16 @@ def get_mongo():
     return client["food_delivery"]
 
 def get_cassandra():
-    cluster = Cluster(["localhost"], port=9042, connection_class=AsyncioConnection, protocol_version=4)
-    session = cluster.connect("food_delivery")
+    cluster = Cluster(
+        ["127.0.0.1"],
+        port=9042,
+        connection_class=AsyncioConnection,
+        protocol_version=4,
+        connect_timeout=30,
+        control_connection_timeout=30,
+    )
+    session = cluster.connect()
+    session.set_keyspace("food_delivery")
     return cluster, session
 
 # ── Timer utility ──────────────────────────────────────────────────────────────
@@ -86,7 +98,7 @@ def record(op, redis_t, mongo_t, cass_t):
         "cassandra_s": round(cass_t, 4),
         "winner":    winner,
     })
-    print(f"  {op:<30} R:{redis_t:>7.4f}s  M:{mongo_t:>7.4f}s  C:{cass_t:>7.4f}s  ← {winner}")
+    print(f"  {op:<30} R:{redis_t:>7.4f}s  M:{mongo_t:>7.4f}s  C:{cass_t:>7.4f}s  << {winner}")
 
 # ─────────────────────────────────────────────────────────────────────────────
 # INSERT BENCHMARK — 1,000 fresh order records
@@ -95,6 +107,18 @@ def run_insert_benchmark(r, db, cass_session):
     print("\n[INSERT] Inserting 1,000 fresh order records per DB...")
     N = 1000
     base_id = 9_000_001
+
+    # ── Cleanup any records from a previous benchmark run ─────────────────────
+    # Redis: DELETE each hash key (hset overwrites, but clean for accuracy)
+    pipe = r.pipeline()
+    for i in range(N):
+        pipe.delete(f"order:{base_id + i}")
+    pipe.execute()
+
+    # MongoDB: unique index on order_id causes duplicate error on re-run
+    db["orders"].delete_many({"order_id": {"$gte": base_id, "$lte": base_id + N - 1}})
+
+    # Cassandra: INSERT is an upsert by default — no cleanup needed
 
     # Fresh order dicts
     orders = []
@@ -277,16 +301,15 @@ def run_q4(r, db, cass_session):
         ]))
 
     cass_stmt = cass_session.prepare(
-        "SELECT item_id, SUM(quantity) as total_qty FROM order_items_by_item "
-        "WHERE item_id = ? LIMIT 1000"
+        "SELECT quantity FROM order_items_by_item WHERE item_id = ? LIMIT 10000"
     )
     def cass_q4():
-        # Cassandra cannot do global aggregation efficiently; sample top items
+        # Cassandra has no global aggregation; sample 100 items and rank by total qty
         sample_ids = random.sample(range(1, 50_001), 100)
         results = []
         for iid in sample_ids:
             rows = list(cass_session.execute(cass_stmt, [iid]))
-            total = sum(r.quantity for r in rows if r.quantity)
+            total = sum(r.quantity for r in rows)
             results.append((iid, total))
         return sorted(results, key=lambda x: -x[1])[:10]
 
@@ -350,18 +373,26 @@ def run_update_benchmark(r, db, cass_session):
         ops = [UpdateOne({"order_id": oid}, {"$set": {"status": "Delivered"}}) for oid in oids]
         db["orders"].bulk_write(ops, ordered=False)
 
-    cass_stmt = cass_session.prepare("""
-        UPDATE orders_by_restaurant SET status = ?
-        WHERE restaurant_id = ? AND order_time = ? AND order_id = ?
-    """)
-    # Cassandra UPDATE requires full primary key — use a simplified approach
+    # Cassandra UPDATE requires the full primary key (restaurant_id, order_time, order_id).
+    # We must read the key first, then write — this read-before-write pattern is the real
+    # update cost in Cassandra and is accurately reflected in the benchmark timing.
+    cass_update_stmt = cass_session.prepare(
+        "UPDATE orders_by_restaurant SET status = ? "
+        "WHERE restaurant_id = ? AND order_time = ? AND order_id = ?"
+    )
+    cass_select_stmt = cass_session.prepare(
+        "SELECT restaurant_id, order_time, order_id "
+        "FROM orders_by_restaurant WHERE restaurant_id = ? LIMIT 1"
+    )
     def cass_update():
-        # For Cassandra, we'd need to know partition key; simulate by re-reading
-        for oid in oids[:100]:   # cap at 100 for timing fairness
-            cass_session.execute(
-                "SELECT restaurant_id, order_time FROM orders_by_restaurant "
-                "WHERE restaurant_id = %s LIMIT 1", [random.randint(1, 5000)]
-            )
+        for _ in range(100):   # cap at 100; each requires a read + write
+            rid = random.randint(1, 5000)
+            row = cass_session.execute(cass_select_stmt, [rid]).one()
+            if row:
+                cass_session.execute(
+                    cass_update_stmt,
+                    ("Delivered", row.restaurant_id, row.order_time, row.order_id)
+                )
 
     record("Update 1K order statuses", measure(redis_update, 1), measure(mongo_update, 1), measure(cass_update, 1))
 
